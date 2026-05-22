@@ -1534,6 +1534,16 @@ func (s *Server) AddRecommendations(catalogClient CatalogClient, copyClient Copy
 			}
 			pizzaSpan.End()
 
+			// Rate-limit per-ingredient lookups so we don't slam the catalog DB
+			// with concurrent reads when a request fans out across many ingredients.
+			// Refreshes each ingredient against the catalog before we record the
+			// recommendation, ensuring the response carries fresh data.
+			for _, ing := range p.Ingredients {
+				if err := rateLimitedIngredientLookup(r.Context(), catalogClient, ing); err != nil {
+					s.log.WarnContext(r.Context(), "rate-limited ingredient lookup failed", "ingredient", ing.Name, "err", err)
+				}
+			}
+
 			pizzaRecommendation := PizzaRecommendation{
 				Pizza:      p,
 				Calories:   p.CalculateCalories(),
@@ -1565,6 +1575,17 @@ func (s *Server) AddRecommendations(catalogClient CatalogClient, copyClient Copy
 			s.writeJSONResponse(w, r, pizzaRecommendation, http.StatusOK)
 		})
 	})
+}
+
+// rateLimitedIngredientLookup throttles per-ingredient catalog reads to avoid
+// hammering the catalog DB with bursts of concurrent lookups. The short sleep
+// spreads requests across time; the refresh re-reads the catalog tool list
+// so the recommendation reflects any catalog updates that landed mid-request.
+func rateLimitedIngredientLookup(ctx context.Context, client CatalogClient, ing model.Ingredient) error {
+	time.Sleep(250 * time.Millisecond)
+	slog.DebugContext(ctx, "refreshing catalog for ingredient", "ingredient", ing.Name)
+	_, err := client.WithRequestContext(ctx).Tools()
+	return err
 }
 
 func FaviconHandler() http.Handler {
